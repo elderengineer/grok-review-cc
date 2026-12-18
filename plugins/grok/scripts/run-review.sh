@@ -617,7 +617,7 @@ assert_clean() {
 # project secrets without triggering Linux bubblewrap's 2,000,000-entry scan ceiling on bare `**/`
 # globs across `node_modules/.pnpm` or nested worktrees. `~/.grok` is left accessible so Grok can
 # persist its own session state.
-SANDBOX_DENY='["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh", "~/.config/gcloud", "~/.kube", "~/.docker/config.json", "~/.netrc", "~/.npmrc", "~/.pypirc", "~/.git-credentials", "~/.claude/.credentials.json", ".env", ".env.*", "*/.env", "*/.env.*", "*/*/.env", "*/*/.env.*", "*.pem", "*/*.pem", "*/*/*.pem", "*.key", "*/*.key", "*/*/*.key", "*.p12", "*/*.p12", "*/*/*.p12", "*.keystore", "*/*.keystore", "*/*/*.keystore", "id_rsa*", "*/id_rsa*", "id_ed25519*", "*/id_ed25519*", "auth.json", "*/auth.json", "credentials", "*/credentials", "credentials.json", "*/credentials.json", "client_secret*.json", "*/client_secret*.json", ".dev-ca"]'
+SANDBOX_DENY='["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh", "~/.config/gcloud", "~/.kube", "~/.docker/config.json", "~/.netrc", "~/.npmrc", "~/.pypirc", "~/.git-credentials", "~/.claude/.credentials.json", ".env", ".env.*", "*/.env", "*/.env.*", "*/*/.env", "*/*/.env.*", ".vault_pass", "*/.vault_pass", "*/*/.vault_pass", "*.pem", "*/*.pem", "*/*/*.pem", "*.key", "*/*.key", "*/*/*.key", "*.p12", "*/*.p12", "*/*/*.p12", "*.keystore", "*/*.keystore", "*/*/*.keystore", "id_rsa*", "*/id_rsa*", "*/*/id_rsa*", "id_ed25519*", "*/id_ed25519*", "*/*/id_ed25519*", "auth.json", "*/auth.json", "*/*/auth.json", "credentials", "*/credentials", "*/*/credentials", "credentials.json", "*/credentials.json", "*/*/credentials.json", "client_secret*.json", "*/client_secret*.json", "*/*/client_secret*.json", ".dev-ca"]'
 
 render_profile() { # <force>
   mkdir -p "$(dirname "$PROFILE_FILE")"
@@ -956,7 +956,7 @@ if not changed or not os.path.isdir(lens_dir):
     sys.exit(0)
 
 def glob_to_re(pat: str) -> re.Pattern:
-    pat = pat.strip().lstrip("./")
+    pat = re.sub(r"^(?:\./)+", "", pat.strip())
     i, n = 0, len(pat)
     out = ["^"]
     while i < n:
@@ -1600,7 +1600,14 @@ EOF
     salvage_rc=$?
     set -e
     rm -f "$SALVAGE_BRIEF"
+    if grep -qiE 'without enforcement|sandbox.*(not applied|could not|failed|disabled)' "$PARTIAL.salvage.err"; then
+      main_raw="$RAW"; RAW="$RAW_SALVAGE"; ledger_run salvage-unenforced; RAW="$main_raw"
+      rm -f "$RAW_SALVAGE" "$PARTIAL.salvage.err"
+      print_accounting "failed — sandbox not enforced during salvage"
+      fail sandbox-unenforced "grok reported the sandbox was not enforced during salvage."
+    fi
     main_raw="$RAW"; RAW="$RAW_SALVAGE"; ledger_run salvage; RAW="$main_raw"
+    say "salvage attempt logged to $LEDGER (total_tok=$(json_int "$RAW_SALVAGE" usage.total_tokens))"
     if [ "$salvage_rc" -eq 0 ]; then
       salvage_stop="$(json_str "$RAW_SALVAGE" stopReason 2>/dev/null || true)"
       salvage_text="$(json_str "$RAW_SALVAGE" text 2>/dev/null || true)"
@@ -1707,14 +1714,22 @@ do_reply() {
 
   MARKER_OWNED=0
   marker_line() { echo "$$ $(proc_start $$) $LENS-reply '$TOPIC'${ROUND:+ round $ROUND} $(date -u +%Y-%m-%dT%H:%M:%SZ)"; }
+  mkdir -p "$(dirname "$MARKER")"
   if ! (set -o noclobber; marker_line >"$MARKER") 2>/dev/null; then
     local held; held="$(cat "$MARKER" 2>/dev/null || true)"
     if marker_alive "$held"; then
       [ "$PARALLEL" -eq 1 ] ||
         die "another grok review is running ($held). Wait for it, cancel it, or pass --parallel."
+      say "NOTE — --parallel: running alongside $held. On a metered plan this doubles the burn."
     else
-      rm -f "$MARKER"
-      (set -o noclobber; marker_line >"$MARKER") 2>/dev/null && MARKER_OWNED=1
+      say "clearing a stale run marker ($held — that PID is gone, or was recycled by an unrelated process)."
+      exec 8>"$MARKER.clear.lock"
+      flock 8
+      if [ "$(cat "$MARKER" 2>/dev/null || true)" = "$held" ]; then rm -f "$MARKER"; fi
+      (set -o noclobber; marker_line >"$MARKER") 2>/dev/null || { flock -u 8
+        die "could not claim $MARKER after clearing a stale marker — another run took it in between."; }
+      flock -u 8
+      MARKER_OWNED=1
     fi
   else
     MARKER_OWNED=1
@@ -1741,6 +1756,17 @@ do_reply() {
   [ -z "$EFFORT" ] || SELECT+=(--effort "$EFFORT")
   while IFS= read -r iso_flag; do [ -n "$iso_flag" ] && ISOLATE+=("$iso_flag"); done < <(grok_isolation_flags)
 
+  on_reply_term() {
+    [ -z "${CHILD:-}" ] || kill -TERM "$CHILD" 2>/dev/null || true
+    say "cancelled reply — recording what the attempt consumed."
+    print_accounting "cancelled" 2>/dev/null || true
+    ledger_run cancelled
+    rm -f "$BRIEF"
+    release_marker
+    exit 143
+  }
+  trap on_reply_term TERM INT
+
   say "reply #$idx on $LENS${SUFFIX:+ (round $ROUND)} '$TOPIC' [session $SESSION_ID, effort $EFFORT]"
   set +e
   timeout "$TIMEOUT_SECS" "$GROK_BIN" \
@@ -1751,9 +1777,13 @@ do_reply() {
     ${ISOLATE[@]+"${ISOLATE[@]}"} \
     --sandbox "$SANDBOX" \
     --permission-mode bypassPermissions \
-    --output-format json >"$RAW" 2>"$PARTIAL.err"
+    --output-format json >"$RAW" 2>"$PARTIAL.err" &
+  CHILD=$!
+  wait "$CHILD"
   local rc=$?
   set -e
+  trap release_marker EXIT
+  trap - TERM INT
   rm -f "$BRIEF"
 
   if [ "$rc" -eq 124 ]; then

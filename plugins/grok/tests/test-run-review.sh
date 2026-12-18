@@ -634,6 +634,7 @@ check "a repo under /tmp is refused (read-only still permits writes there)" "$(d
 # ==================================================================================================
 banner "hardened sandbox profile, idempotent --force, and expired auth warning"
 check "rendered profile denies host ~/.ssh" "$(have "$REPO/.grok/sandbox.toml" '"~/.ssh"' && echo 0 || echo 1)"
+check "rendered profile denies depth-2 .vault_pass" "$(have "$REPO/.grok/sandbox.toml" '"*/*/.vault_pass"' && echo 0 || echo 1)"
 check "rendered profile avoids bare **/ globs that hit 2M-entry bwrap ceiling" "$(! grep -q '\*\*/' "$REPO/.grok/sandbox.toml" && echo 0 || echo 1)"
 run setup --no-probe --force >/dev/null 2>&1
 run setup --no-probe --force >/dev/null 2>&1
@@ -677,6 +678,14 @@ rc=$(FAKE_MODERN_FLAGS=1 FAKE_MODE=reply_dirty run reply code --topic glued --me
 check "reply refuses when the working tree changes" "$(died $rc)"
 rm -f "$REPO/reply-injected.txt"
 
+( GROK_REVIEW_TIMEOUT=60 FAKE_MODERN_FLAGS=1 FAKE_MODE=hang run reply code --topic glued --message "Hang reply" >/dev/null 2>&1 ) &
+reply_launched=$!
+for _ in $(seq 40); do [ -f "$REPO/.grok-review/.running" ] && break; sleep 0.25; done
+out="$(run cancel 2>&1)"; rc=$?
+wait "$reply_launched" 2>/dev/null || true
+check "cancel stops an in-flight reply and releases the marker" "$(lived $rc)"
+check "…leaving no .running marker behind" "$([ ! -f "$REPO/.grok-review/.running" ] && echo 0 || echo 1)"
+
 # ==================================================================================================
 banner "tracked .grok/lenses, path-gated project review lenses, and remote-first detect_base"
 run new-lens tracked-audit --tracked >/dev/null 2>&1
@@ -703,11 +712,22 @@ paths:
 ---
 Path-gated billing rule: must not activate on src-only diffs.
 EOF
-git -C "$REPO" add .opencode && git -C "$REPO" commit -qm "add project lenses"
+cat >"$REPO/.opencode/code-review/lenses/dotfile-area.md" <<'EOF'
+---
+paths:
+  - '.trivyignore'
+  - '.github/workflows/**'
+---
+Dot-prefixed path rule: review workflow and scanner ignore changes.
+EOF
+mkdir -p "$REPO/.github/workflows"
+echo "name: ci" >"$REPO/.github/workflows/ci.yml"
+git -C "$REPO" add .opencode .github && git -C "$REPO" commit -qm "add project lenses"
 p="$REPO/.grok-review/plens/code-review-prompt.md"; mkdir -p "$(dirname "$p")"; good_brief "$p"
 FAKE_MODE=ok run review code --topic plens >/dev/null 2>&1
 check "always-on project lens (no paths:) is appended" "$(have "$FAKE_MSG" 'money is integer cents' && echo 0 || echo 1)"
 check "matching path-gated project lens is appended" "$(have "$FAKE_MSG" 'check idempotency in src' && echo 0 || echo 1)"
+check "dot-prefixed path-gated project lens (.github/workflows/**) is appended" "$(have "$FAKE_MSG" 'review workflow and scanner ignore changes' && echo 0 || echo 1)"
 check "non-matching path-gated project lens is omitted" "$(! have "$FAKE_MSG" 'must not activate on src-only diffs' && echo 0 || echo 1)"
 
 p="$REPO/.grok-review/plens-off/code-review-prompt.md"; mkdir -p "$(dirname "$p")"; good_brief "$p"

@@ -105,11 +105,13 @@ extends = "read-only"
 deny = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh", "~/.config/gcloud", "~/.kube",
         "~/.docker/config.json", "~/.netrc", "~/.npmrc", "~/.pypirc", "~/.git-credentials",
         "~/.claude/.credentials.json", ".env", ".env.*", "*/.env", "*/.env.*", "*/*/.env",
-        "*/*/.env.*", "*.pem", "*/*.pem", "*/*/*.pem", "*.key", "*/*.key", "*/*/*.key",
-        "*.p12", "*/*.p12", "*/*/*.p12", "*.keystore", "*/*.keystore", "*/*/*.keystore",
-        "id_rsa*", "*/id_rsa*", "id_ed25519*", "*/id_ed25519*", "auth.json", "*/auth.json",
-        "credentials", "*/credentials", "credentials.json", "*/credentials.json",
-        "client_secret*.json", "*/client_secret*.json", ".dev-ca"]
+        "*/*/.env.*", ".vault_pass", "*/.vault_pass", "*/*/.vault_pass", "*.pem", "*/*.pem",
+        "*/*/*.pem", "*.key", "*/*.key", "*/*/*.key", "*.p12", "*/*.p12", "*/*/*.p12",
+        "*.keystore", "*/*.keystore", "*/*/*.keystore", "id_rsa*", "*/id_rsa*", "*/*/id_rsa*",
+        "id_ed25519*", "*/id_ed25519*", "*/*/id_ed25519*", "auth.json", "*/auth.json",
+        "*/*/auth.json", "credentials", "*/credentials", "*/*/credentials", "credentials.json",
+        "*/credentials.json", "*/*/credentials.json", "client_secret*.json",
+        "*/client_secret*.json", "*/*/client_secret*.json", ".dev-ca"]
 ```
 
 `read-only` already limits writes to `~/.grok/` and the temp directories and, on Linux, blocks
