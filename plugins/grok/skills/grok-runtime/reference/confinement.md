@@ -102,14 +102,25 @@ error is `Permission denied` rather than something more obviously self-inflicted
 ```toml
 [profiles.grok-review]
 extends = "read-only"
-deny = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*",
-        "**/auth.json", "**/.netrc", "**/credentials", "**/*.p12", "**/*.keystore"]
+deny = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh", "~/.config/gcloud", "~/.kube",
+        "~/.docker/config.json", "~/.netrc", "~/.npmrc", "~/.pypirc", "~/.git-credentials",
+        "~/.claude/.credentials.json", ".env", ".env.*", "*/.env", "*/.env.*", "*/*/.env",
+        "*/*/.env.*", "*.pem", "*/*.pem", "*/*/*.pem", "*.key", "*/*.key", "*/*/*.key",
+        "*.p12", "*/*.p12", "*/*/*.p12", "*.keystore", "*/*.keystore", "*/*/*.keystore",
+        "id_rsa*", "*/id_rsa*", "id_ed25519*", "*/id_ed25519*", "auth.json", "*/auth.json",
+        "credentials", "*/credentials", "credentials.json", "*/credentials.json",
+        "client_secret*.json", "*/client_secret*.json", ".dev-ca"]
 ```
 
 `read-only` already limits writes to `~/.grok/` and the temp directories and, on Linux, blocks
-child-process network through seccomp. The `deny` list adds kernel-enforced read+write denial for
-credential-shaped paths on top of it — and, just as importantly, makes the profile non-empty, which
-is what makes an unappliable profile refuse to start instead of running unenforced.
+child-process network through seccomp. Because `read-only` grants filesystem reads outside the
+workspace (including linked git worktree `.git` common dirs and package stores) and relative globs
+in `deny` match only inside the workspace, `~/...` entries are listed explicitly to kernel-deny
+host credentials (`~/.ssh`, `~/.aws`, `~/.config/gh`, etc., while leaving `~/.grok` accessible for
+Grok's own session persistence). Inside the workspace, bounded-depth globs (`*`, `*/*`) replace bare
+`**/` globs so Linux bubblewrap does not hit Grok's 2,000,000-entry scan ceiling across
+`node_modules/.pnpm` or nested worktrees. The non-empty `deny` list also makes an unappliable
+profile refuse to start instead of running unenforced.
 
 Two things it deliberately does not do. It does not restrict *reads* of the tree: a code review has
 to read the whole repository, which is why the reviewer is a full agent with a shell and git rather

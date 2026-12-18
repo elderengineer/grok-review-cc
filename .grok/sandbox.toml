@@ -1,4 +1,3 @@
-
 # Sandbox profile for the grok review harness (github.com/elderengineer/grok-review-cc).
 #
 # Why a CUSTOM profile rather than plain `--sandbox read-only`: a BUILT-IN profile that cannot be
@@ -8,8 +7,9 @@
 # instead, and the non-empty `deny` list is what makes that refusal kernel-backed on Linux via
 # bubblewrap. (`~/.grok/docs/user-guide/18-sandbox.md`, "Platform Support".)
 #
-# The reviewer still needs to read the whole tree and run `git diff` — this is about WRITES.
+# `~/...` entries protect host credentials outside the workspace; bounded relative globs protect
+# repo secrets without crawling deep dependency trees on Linux.
 # Commit this file if you want every checkout of this repository to review under the same policy.
 [profiles.grok-review]
 extends = "read-only"
-deny = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*", "**/auth.json", "**/.netrc", "**/credentials", "**/*.p12", "**/*.keystore"]
+deny = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh", "~/.config/gcloud", "~/.kube", "~/.docker/config.json", "~/.netrc", "~/.npmrc", "~/.pypirc", "~/.git-credentials", "~/.claude/.credentials.json", ".env", ".env.*", "*/.env", "*/.env.*", "*/*/.env", "*/*/.env.*", "*.pem", "*/*.pem", "*/*/*.pem", "*.key", "*/*.key", "*/*/*.key", "*.p12", "*/*.p12", "*/*/*.p12", "*.keystore", "*/*.keystore", "*/*/*.keystore", "id_rsa*", "*/id_rsa*", "id_ed25519*", "*/id_ed25519*", "auth.json", "*/auth.json", "credentials", "*/credentials", "credentials.json", "*/credentials.json", "client_secret*.json", "*/client_secret*.json", ".dev-ca"]

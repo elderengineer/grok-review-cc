@@ -34,6 +34,7 @@ first of:
 
 - `${CLAUDE_SKILL_DIR}` when it is set and contains `scripts/run-review.sh`;
 - `~/.agents/skills/grok-review`, then `<repo>/.agents/skills/grok-review`;
+- `~/.gemini/config/skills/grok-review`;
 - `~/.zcode/skills/grok-review`, then `<repo>/.zcode/skills/grok-review`;
 - `~/.claude/skills/grok-review`, then `<repo>/.claude/skills/grok-review`.
 
@@ -46,9 +47,10 @@ shipped lenses from `<skill-dir>/lenses`.
 |---|---|
 | `setup [--force] [--no-probe]` | check the host, render the sandbox profile, gitignore the state dir, and measure the sandbox |
 | `lenses` | list the lenses available in this repo (shipped, overridden, project) |
-| `new-lens <name> [--from <lens>]` | scaffold `.grok-review/lenses/<name>.md` for editing |
+| `new-lens <name> [--from <lens>] [--tracked]` | scaffold `.grok-review/lenses/<name>.md` (or `.grok/lenses/<name>.md` with `--tracked`) |
 | `init [<lens>] [options]` | seed the brief for a lens from its template, then stop |
 | `review [<lens>] [options]` | run the review (the brief must already be filled in) |
+| `reply [<lens>] [options]` | ask a follow-up question on a promoted review's saved `sessionId` (`--message` or `--prompt-file`) |
 | `status` | is a review running here, what was promoted last |
 | `usage [--topic <slug>]` | the ledger: what every attempt consumed |
 | `cancel` | stop the review running in this repository |
@@ -56,8 +58,9 @@ shipped lenses from `<skill-dir>/lenses`.
 | `assert-clean` | refuse if any `.grok-review` file is staged for commit |
 
 Options for `init` / `review`: `--topic <slug>`, `--round <N>`, `--since <ref>`, `--full`,
-`--base <ref>`, `--effort <level>`, `--force`, `--force-size`, `--parallel`. `--effort` is
-`none|minimal|low|medium|high|xhigh|max` and defaults to `medium` (also `GROK_REVIEW_EFFORT`). `--fix`
+`--base <ref>`, `--effort <level>`, `--include-generated`, `--no-project-lenses`, `--force`,
+`--force-size`, `--parallel`. `--effort` is `none|minimal|low|medium|high|xhigh|max` and defaults to
+`medium` (also `GROK_REVIEW_EFFORT`). `--fix`
 is **yours, not the harness's** — it changes nothing about the run, only what you do afterwards (see
 Phase B below).
 
@@ -170,10 +173,14 @@ findings are about older code.
 
 ## Lenses: override and extend
 
-Put `.grok-review/lenses/<name>.md` in the repository and it wins over the shipped lens of the same
-name; a name that does not ship becomes a new lens. There is no list to register it in. A lens that
-applies to every review — house rules, components reviewers keep mis-reading — goes in
+Put `.grok/lenses/<name>.md` (tracked in git, via `new-lens <name> --tracked`) or
+`.grok-review/lenses/<name>.md` (local scratch) in the repository and it wins over the shipped lens
+of the same name; a name that does not ship becomes a new lens. There is no list to register it in.
+House rules that apply to every review go in `.grok/lenses/_context.md` or
 `.grok-review/lenses/_context.md`, which the harness appends to **every** brief as *Project context*.
+If the repository also defines path-gated review lenses in `.agents/code-review/lenses/` or
+`.opencode/code-review/lenses/`, rules matching the diff's changed paths are appended automatically
+(`--no-project-lenses` disables this).
 
 ## Cost discipline
 

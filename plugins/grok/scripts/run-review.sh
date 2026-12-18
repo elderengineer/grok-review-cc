@@ -7,6 +7,7 @@
 #   run-review.sh new-lens   <name> [--from <name>] [--force]
 #   run-review.sh init       [<lens>] [--topic <slug>] [--round <N>] [--force]
 #   run-review.sh review     [<lens>] [--topic <slug>] [--round <N>] [--since <ref> | --full] …
+#   run-review.sh reply      [<lens>] [--topic <slug>] [--round <N>] (--message <text> | --prompt-file <file>)
 #   run-review.sh status | usage [--topic <slug>] | cancel | last | assert-clean
 #
 # The reviewer runs headless under a CUSTOM grok sandbox profile (`.grok/sandbox.toml`): it reads
@@ -61,6 +62,8 @@ MAX_DIFF_LINES="${GROK_REVIEW_MAX_DIFF_LINES:-2500}"
 # Round N is seeded with round N-1's claim table, not the whole previous review. Extras are billed
 # on every later turn, so the extract is capped.
 CLAIM_TABLE_CAP="${GROK_REVIEW_CLAIM_TABLE_CAP:-15}"
+SALVAGE="${GROK_REVIEW_SALVAGE:-1}"
+SALVAGE_TIMEOUT_SECS="${GROK_REVIEW_SALVAGE_TIMEOUT:-300}"
 
 die() { echo "ABORT: $*" >&2; exit 1; }
 say() { echo "grok-review: $*" >&2; }
@@ -73,10 +76,12 @@ usage: run-review.sh <command> [options]
                                      state dir, and MEASURE the sandbox with a small probe run
   lenses    [--json]                 list the lenses available here: shipped defaults, repo
                                      overrides, and repo-only lenses
-  new-lens  <name> [--from <lens>]   scaffold .grok-review/lenses/<name>.md for editing, seeded
-            [--force]                from <lens> (or the shipped lens of the same name)
+  new-lens  <name> [--from <lens>]   scaffold .grok-review/lenses/<name>.md (or .grok/lenses/<name>.md
+            [--tracked] [--force]    with --tracked, for git) seeded from <lens>
   init      [<lens>] [options]       seed the brief for a lens from its template, then stop
   review    [<lens>] [options]       run the review (the brief must already be filled in)
+  reply     [<lens>] [options]       ask a follow-up question on a promoted review's saved session
+            (--message <text> | --prompt-file <path>)
   status                             is a review running here, what was promoted last
   usage     [--topic <slug>]         the ledger: what every attempt consumed
   cancel                             stop the review running in this repository
@@ -84,27 +89,30 @@ usage: run-review.sh <command> [options]
   assert-clean                       refuse if any .grok-review file is staged for commit
 
 options for init / review:
-  --lens <name>   the lens to review through (also accepted as the first positional word)
-  --topic <slug>  groups a brief, its rounds and its dispositions. Default: the current branch
-  --round <N>     re-review round, >= 2; suffixes every path with -r<N>
-  --since <ref>   review only the DELTA, `git diff <ref>...HEAD`. Must be an ancestor of HEAD and
-                  not HEAD. With --round >= 2 this DEFAULTS to the head the previous round
-                  recorded; with no recorded head the run refuses rather than silently re-ship the
-                  whole branch
-  --full          review the whole <base>...HEAD diff even on a re-review — explicit, because it
-                  pays again for the rounds already reviewed
-  --base <ref>    the branch this change is measured against. Default: origin's default branch,
-                  else main/master/develop/trunk, whichever resolves first
-  --effort <lvl>  reasoning effort for the reviewer: none|minimal|low|medium|high|xhigh|max.
-                  Default: medium (GROK_REVIEW_EFFORT). The reviewer re-sends its whole context on
-                  every step, so this is the single biggest cost lever.
-  --force         overwrite an existing brief (init) or review file (review)
-  --force-size    run even though the diff exceeds GROK_REVIEW_MAX_DIFF_LINES
-  --parallel      run even though another review holds .grok-review/.running
+  --lens <name>          the lens to review through (also accepted as the first positional word)
+  --topic <slug>         groups a brief, its rounds and its dispositions. Default: the current branch
+  --round <N>            re-review round, >= 2; suffixes every path with -r<N>
+  --since <ref>          review only the DELTA, `git diff <ref>...HEAD`. Must be an ancestor of HEAD
+                         and not HEAD. With --round >= 2 this DEFAULTS to the head the previous round
+                         recorded; with no recorded head the run refuses rather than silently re-ship
+                         the whole branch
+  --full                 review the whole <base>...HEAD diff even on a re-review — explicit, because
+                         it pays again for the rounds already reviewed
+  --base <ref>           the branch this change is measured against. Default: origin's default branch,
+                         preferring origin/<branch> over a stale local ref
+  --effort <lvl>         reasoning effort for the reviewer: none|minimal|low|medium|high|xhigh|max.
+                         Default: medium (GROK_REVIEW_EFFORT). The reviewer re-sends its whole context
+                         on every step, so this is the single biggest cost lever.
+  --include-generated    keep linguist-generated paths in the diff range and line budget
+  --no-project-lenses    do not auto-append path-gated rules from .agents/code-review/lenses or
+                         .opencode/code-review/lenses
+  --force                overwrite an existing brief (init) or review file (review)
+  --force-size           run even though the diff exceeds GROK_REVIEW_MAX_DIFF_LINES
+  --parallel             run even though another review holds .grok-review/.running
 
 env: GROK_BIN GROK_REVIEW_MODEL GROK_REVIEW_EFFORT GROK_REVIEW_TIMEOUT GROK_REVIEW_SANDBOX
-     GROK_REVIEW_MAX_DIFF_LINES GROK_REVIEW_CLAIM_TABLE_CAP GROK_REVIEW_BASE
-     GROK_REVIEW_INCLUDE_GENERATED
+     GROK_REVIEW_MAX_DIFF_LINES GROK_REVIEW_CLAIM_TABLE_CAP GROK_REVIEW_BASE GROK_REVIEW_SALVAGE
+     GROK_REVIEW_INCLUDE_GENERATED GROK_REVIEW_PROJECT_LENSES_DIR GROK_REVIEW_NO_PROJECT_LENSES
 EOF
   exit 2
 }
@@ -115,6 +123,7 @@ need_repo() {
     die "not inside a git repository — the reviewer diffs a branch, so there has to be one."
   STATE="$ROOT/.grok-review"
   LENS_DIR="$STATE/lenses"
+  TRACKED_LENS_DIR="$ROOT/.grok/lenses"
   LEDGER="$STATE/usage.log"
   MARKER="$STATE/.running"
   LASTFILE="$STATE/last"
@@ -122,21 +131,23 @@ need_repo() {
 }
 
 # --- lenses: shipped defaults, overridable per repository ----------------------------------------
-# Resolution is by NAME: <repo>/.grok-review/lenses/<name>.md wins over the shipped
+# Resolution is by NAME: <repo>/.grok-review/lenses/<name>.md (local scratch) wins over
+# <repo>/.grok/lenses/<name>.md (committed with the repo), which wins over the shipped
 # plugins/grok/lenses/<name>.md. A repo can therefore replace a default lens, or add one that does
 # not ship at all, without forking the plugin. Nothing here enumerates the shipped set — the list
-# IS the union of the two directories, so a dropped-in file is a lens the moment it exists.
+# IS the union of the directories, so a dropped-in file is a lens the moment it exists.
 lens_name_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; }
 
 resolve_lens() { # <name> → path on stdout
   local n="$1"
   [ -f "$LENS_DIR/$n.md" ] && { echo "$LENS_DIR/$n.md"; return 0; }
+  [ -f "$TRACKED_LENS_DIR/$n.md" ] && { echo "$TRACKED_LENS_DIR/$n.md"; return 0; }
   [ -f "$DEFAULT_LENS_DIR/$n.md" ] && { echo "$DEFAULT_LENS_DIR/$n.md"; return 0; }
   return 1
 }
 
 lens_origin() { # <name> → default | overridden | project
-  if [ -f "$LENS_DIR/$1.md" ]; then
+  if [ -f "$LENS_DIR/$1.md" ] || [ -f "$TRACKED_LENS_DIR/$1.md" ]; then
     [ -f "$DEFAULT_LENS_DIR/$1.md" ] && echo overridden || echo project
   else
     echo default
@@ -161,6 +172,7 @@ lens_list() { # → "<name> <origin> <summary>" per line, sorted
   local f n
   {
     [ -d "$DEFAULT_LENS_DIR" ] && ls "$DEFAULT_LENS_DIR" 2>/dev/null
+    [ -d "$TRACKED_LENS_DIR" ] && ls "$TRACKED_LENS_DIR" 2>/dev/null
     [ -d "$LENS_DIR" ] && ls "$LENS_DIR" 2>/dev/null
   } | grep -E '\.md$' | grep -v '^_' | sed 's/\.md$//' | sort -u | while read -r n; do
     f="$(resolve_lens "$n")" || continue
@@ -176,32 +188,37 @@ show_lenses() {
   done < <(lens_list)
   echo
   echo "default    ships with the plugin        $DEFAULT_LENS_DIR"
-  echo "overridden this repo replaced it        $LENS_DIR"
-  echo "project    this repo added it           $LENS_DIR"
+  echo "overridden this repo replaced it        $TRACKED_LENS_DIR (tracked) or $LENS_DIR (scratch)"
+  echo "project    this repo added it           $TRACKED_LENS_DIR (tracked) or $LENS_DIR (scratch)"
   echo
-  echo "Override or add one:  run-review.sh new-lens <name> [--from <lens>]"
+  echo "Override or add one:  run-review.sh new-lens <name> [--from <lens>] [--tracked]"
+  [ -f "$TRACKED_LENS_DIR/_context.md" ] &&
+    echo "Project context:      $TRACKED_LENS_DIR/_context.md is appended to EVERY brief."
   [ -f "$LENS_DIR/_context.md" ] &&
     echo "Project context:      $LENS_DIR/_context.md is appended to EVERY brief."
   return 0
 }
 
-new_lens() { # <name> [--from <lens>] [--force]
-  local name="$1" from="" force=0
+new_lens() { # <name> [--from <lens>] [--tracked] [--force]
+  local name="$1" from="" force=0 tracked=0 target_dir
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
-      --from)  [ $# -ge 2 ] || usage; from="$2"; shift 2 ;;
-      --force) force=1; shift ;;
+      --from)    [ $# -ge 2 ] || usage; from="$2"; shift 2 ;;
+      --tracked) tracked=1; shift ;;
+      --force)   force=1; shift ;;
       *) usage ;;
     esac
   done
   lens_name_ok "$name" || die "lens name '$name' is not usable — use lowercase letters, digits, '.', '-' and '_', starting with a letter or digit."
-  local dest="$LENS_DIR/$name.md" src=""
+  target_dir="$LENS_DIR"
+  [ "$tracked" -eq 1 ] && target_dir="$TRACKED_LENS_DIR"
+  local dest="$target_dir/$name.md" src=""
   if [ -e "$dest" ] && [ "$force" -ne 1 ]; then
     die "$dest already exists — edit it, or pass --force to reset it."
   fi
   src="$(resolve_lens "${from:-$name}")" || src=""
-  mkdir -p "$LENS_DIR"
+  mkdir -p "$target_dir"
   if [ -n "$src" ]; then
     cp "$src" "$dest"
     say "seeded $dest from $src — edit it; it now wins over the shipped lens of that name."
@@ -362,6 +379,69 @@ json_int() { # <file> <dotted-path>
 json_models() {
   if command -v jq >/dev/null 2>&1; then jq -r '(.modelUsage // {}) | keys | join(", ")' "$1"
   else python3 -c 'import json,sys; print(", ".join(sorted((json.load(open(sys.argv[1])).get("modelUsage") or {}))))' "$1"; fi
+}
+
+# grok 1.0.x `--output-format json` concatenates assistant narration across tool turns into `.text`
+# with no newline separator (e.g. `...renders.## Claim table`, `...names.### F1`), which breaks
+# start-of-line heading detection in `section_body`. Split glued markdown headings (`##`..`######`)
+# and the closing sentinel onto their own lines while leaving fenced blocks and inline code intact.
+normalize_review_text() { # stdin → stdout
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import re, sys
+
+sentinel = sys.argv[1]
+raw = sys.stdin.read()
+out = []
+in_fence = False
+fence_re = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+
+def split_outside_ticks(line: str) -> str:
+    parts = re.split(r"(`+[^`]*`+)", line)
+    fixed = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            fixed.append(part)
+            continue
+        part = re.sub(r"([^\s#`])(#{2,6}[ \t]+\S)", r"\1\n\n\2", part)
+        if sentinel in part:
+            part = re.sub(r"([^\s])(" + re.escape(sentinel) + r")", r"\1\n\n\2", part)
+        fixed.append(part)
+    return "".join(fixed)
+
+for line in raw.splitlines(keepends=True):
+    if fence_re.match(line):
+        in_fence = not in_fence
+        out.append(line)
+        continue
+    if in_fence:
+        out.append(line)
+    else:
+        out.append(split_outside_ticks(line))
+
+sys.stdout.write("".join(out))
+' "$SENTINEL"
+  else
+    sed -E "s/([^[:space:]#\`])(#{2,6}[[:space:]]+[^[:space:]])/\1\n\n\2/g; s/([^[:space:]])($SENTINEL)/\1\n\n\2/g"
+  fi
+}
+
+GROK_HELP_CACHE=""
+load_grok_help() {
+  [ -n "$GROK_HELP_CACHE" ] || GROK_HELP_CACHE="$("$GROK_BIN" --help 2>&1 || true)"
+}
+
+grok_supports_flag() { # <--flag>
+  load_grok_help
+  grep -qE -- "(^|[[:space:]])$1([[:space:],=]|$)" <<<"$GROK_HELP_CACHE"
+}
+
+grok_isolation_flags() { # prints one supported flag per line
+  local f
+  for f in --no-memory --no-subagents --disable-web-search; do
+    grok_supports_flag "$f" && echo "$f"
+  done
+  return 0
 }
 
 # --- the usage ledger ------------------------------------------------------------------------------
@@ -532,7 +612,12 @@ assert_clean() {
 }
 
 # --- setup ------------------------------------------------------------------------------------------
-SANDBOX_DENY='["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*", "**/auth.json", "**/.netrc", "**/credentials", "**/*.p12", "**/*.keystore"]'
+# Home-anchored `~/...` paths protect user credentials under `extends = "read-only"` (which allows
+# reads outside the workspace unless denied), while bounded-depth workspace globs (`*`, `*/*`) cover
+# project secrets without triggering Linux bubblewrap's 2,000,000-entry scan ceiling on bare `**/`
+# globs across `node_modules/.pnpm` or nested worktrees. `~/.grok` is left accessible so Grok can
+# persist its own session state.
+SANDBOX_DENY='["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh", "~/.config/gcloud", "~/.kube", "~/.docker/config.json", "~/.netrc", "~/.npmrc", "~/.pypirc", "~/.git-credentials", "~/.claude/.credentials.json", ".env", ".env.*", "*/.env", "*/.env.*", "*/*/.env", "*/*/.env.*", "*.pem", "*/*.pem", "*/*/*.pem", "*.key", "*/*.key", "*/*/*.key", "*.p12", "*/*.p12", "*/*/*.p12", "*.keystore", "*/*.keystore", "*/*/*.keystore", "id_rsa*", "*/id_rsa*", "id_ed25519*", "*/id_ed25519*", "auth.json", "*/auth.json", "credentials", "*/credentials", "credentials.json", "*/credentials.json", "client_secret*.json", "*/client_secret*.json", ".dev-ca"]'
 
 render_profile() { # <force>
   mkdir -p "$(dirname "$PROFILE_FILE")"
@@ -541,17 +626,27 @@ render_profile() { # <force>
       echo "  profile [profiles.$SANDBOX] already in $PROFILE_FILE — kept (--force rewrites it)"
       return 0
     fi
-    # Drop the existing block: from its header to the line before the next [ ... ] header.
+    # Drop the existing block AND its preceding harness comment header, up to the next [ ... ] table.
     awk -v p="[profiles.$SANDBOX]" '
+      /^# Sandbox profile for the grok review harness/ { buf = $0 "\n"; in_hdr = 1; next }
+      in_hdr && (/^#/ || /^[[:space:]]*$/) { buf = buf $0 "\n"; next }
+      in_hdr {
+        in_hdr = 0
+        if ($0 == p) { buf = ""; skip = 1; next }
+        printf "%s", buf; buf = ""
+      }
       $0 == p { skip = 1; next }
       skip && /^\[/ { skip = 0 }
       !skip
+      END { if (in_hdr) printf "%s", buf }
     ' "$PROFILE_FILE" > "$PROFILE_FILE.tmp"
     mv "$PROFILE_FILE.tmp" "$PROFILE_FILE"
     echo "  rewrote [profiles.$SANDBOX] in $PROFILE_FILE"
   fi
+  if [ -s "$PROFILE_FILE" ]; then
+    printf '\n' >>"$PROFILE_FILE"
+  fi
   cat >>"$PROFILE_FILE" <<EOF
-
 # Sandbox profile for the grok review harness (github.com/elderengineer/grok-review-cc).
 #
 # Why a CUSTOM profile rather than plain \`--sandbox read-only\`: a BUILT-IN profile that cannot be
@@ -561,7 +656,8 @@ render_profile() { # <force>
 # instead, and the non-empty \`deny\` list is what makes that refusal kernel-backed on Linux via
 # bubblewrap. (\`~/.grok/docs/user-guide/18-sandbox.md\`, "Platform Support".)
 #
-# The reviewer still needs to read the whole tree and run \`git diff\` — this is about WRITES.
+# \`~/...\` entries protect host credentials outside the workspace; bounded relative globs protect
+# repo secrets without crawling deep dependency trees on Linux.
 # Commit this file if you want every checkout of this repository to review under the same policy.
 [profiles.$SANDBOX]
 extends = "read-only"
@@ -606,8 +702,11 @@ then print the three result lines and nothing else. Do not read or change anythi
    Otherwise print:                         PROBE READ=FAILED
 EOF
   echo "  running the sandbox probe (one small model call)…"
+  local ISOLATE=() iso_f
+  while IFS= read -r iso_f; do [ -n "$iso_f" ] && ISOLATE+=("$iso_f"); done < <(grok_isolation_flags)
   set +e
   timeout 300 "$GROK_BIN" --prompt-file "$brief" --cwd "$ROOT" \
+    ${ISOLATE[@]+"${ISOLATE[@]}"} \
     --sandbox "$SANDBOX" --permission-mode bypassPermissions \
     --output-format json >"$out" 2>"$err"
   rc=$?
@@ -655,8 +754,42 @@ do_setup() {
     echo "  grok             MISSING — install it: curl -fsSL https://grok.com/install.sh | bash   (then: grok login)"
     missing=1
   fi
-  if [ -s "$HOME/.grok/auth.json" ] || [ -n "${GROK_API_KEY:-}" ]; then
-    echo "  grok login       OK (~/.grok/auth.json)"
+  if [ -n "${GROK_API_KEY:-}" ]; then
+    echo "  grok login       OK (GROK_API_KEY)"
+  elif [ -s "$HOME/.grok/auth.json" ]; then
+    local auth_state="ok"
+    if command -v python3 >/dev/null 2>&1; then
+      auth_state="$(python3 - "$HOME/.grok/auth.json" <<'PY' 2>/dev/null || echo "unreadable"
+import json, sys, time
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+exps = []
+def walk(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("expires_at", "expiresAt") and isinstance(v, (int, float)) and v > 0:
+                exps.append(v / 1000.0 if v > 1e11 else float(v))
+            else:
+                walk(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            walk(item)
+walk(data)
+if not data:
+    print("empty")
+elif exps and max(exps) < time.time():
+    print("expired")
+else:
+    print("ok")
+PY
+)"
+    fi
+    case "$auth_state" in
+      expired)    echo "  grok login       WARNING (~/.grok/auth.json access token is expired — run 'grok login' if the probe fails)" ;;
+      empty)      echo "  grok login       MISSING (~/.grok/auth.json is empty) — run: grok login"; missing=1 ;;
+      unreadable) echo "  grok login       MISSING (~/.grok/auth.json is unreadable JSON) — run: grok login"; missing=1 ;;
+      *)          echo "  grok login       OK (~/.grok/auth.json)" ;;
+    esac
   else
     echo "  grok login       MISSING — run: grok login"
     missing=1
@@ -718,17 +851,23 @@ do_setup() {
   echo "Next: /grok:review code   (or: run-review.sh init code, fill the brief, then run-review.sh review code)"
 }
 
-# --- argument parsing for init / review --------------------------------------------------------------
+# --- argument parsing for init / review / reply ------------------------------------------------------
 parse_run_args() {
   LENS="" TOPIC="" ROUND="" FORCE=0 SINCE="" FULL=0 FORCE_SIZE=0 PARALLEL=0 BASE="${GROK_REVIEW_BASE:-}"
+  NO_PROJECT_LENSES="${GROK_REVIEW_NO_PROJECT_LENSES:-0}"
+  REPLY_MSG="" REPLY_FILE=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --lens)   [ $# -ge 2 ] || usage; LENS="$2";  shift 2 ;;
-      --topic)  [ $# -ge 2 ] || usage; TOPIC="$2"; shift 2 ;;
-      --round)  [ $# -ge 2 ] || usage; ROUND="$2"; shift 2 ;;
-      --since)  [ $# -ge 2 ] || usage; SINCE="$2"; shift 2 ;;
-      --base)   [ $# -ge 2 ] || usage; BASE="$2";  shift 2 ;;
-      --effort) [ $# -ge 2 ] || usage; EFFORT="$2"; shift 2 ;;
+      --lens)        [ $# -ge 2 ] || usage; LENS="$2";       shift 2 ;;
+      --topic)       [ $# -ge 2 ] || usage; TOPIC="$2";      shift 2 ;;
+      --round)       [ $# -ge 2 ] || usage; ROUND="$2";      shift 2 ;;
+      --since)       [ $# -ge 2 ] || usage; SINCE="$2";      shift 2 ;;
+      --base)        [ $# -ge 2 ] || usage; BASE="$2";       shift 2 ;;
+      --effort)      [ $# -ge 2 ] || usage; EFFORT="$2";     shift 2 ;;
+      --message)     [ $# -ge 2 ] || usage; REPLY_MSG="$2";  shift 2 ;;
+      --prompt-file) [ $# -ge 2 ] || usage; REPLY_FILE="$2"; shift 2 ;;
+      --include-generated) GROK_REVIEW_INCLUDE_GENERATED=1;  shift ;;
+      --no-project-lenses) NO_PROJECT_LENSES=1;              shift ;;
       --full)       FULL=1;       shift ;;
       --force)      FORCE=1;      shift ;;
       # Claude's flag, not the harness's: Phase B is Claude editing host-side after the run, and
@@ -766,6 +905,7 @@ parse_run_args() {
   PROMPT="$DIR/$LENS-review$SUFFIX-prompt.md"
   OUT="$DIR/$LENS-review$SUFFIX.md"
   HEADFILE="$DIR/$LENS-review$SUFFIX.head"
+  SESSIONFILE="$DIR/$LENS-review$SUFFIX.session"
   CLAIMSFILE="$DIR/$LENS-review$SUFFIX.claims.md"
   RESPONSE="$DIR/$LENS-review$SUFFIX-response.md"
   LOCK="$OUT.lock"
@@ -793,10 +933,102 @@ detect_base() {
   b="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
   for c in "${b#origin/}" main master develop trunk; do
     [ -n "$c" ] || continue
-    if git rev-parse --verify -q "$c^{commit}" >/dev/null 2>&1; then echo "$c"; return 0; fi
+    # Prefer origin/<branch> over a local ref, which is routinely stale inside linked worktrees.
     if git rev-parse --verify -q "origin/$c^{commit}" >/dev/null 2>&1; then echo "origin/$c"; return 0; fi
+    if git rev-parse --verify -q "$c^{commit}" >/dev/null 2>&1; then echo "$c"; return 0; fi
   done
   return 1
+}
+
+# Activate committed path-gated project review rules (`.agents/code-review/lenses/*.md` or
+# `.opencode/code-review/lenses/*.md`, or `GROK_REVIEW_PROJECT_LENSES_DIR`). A file with no `paths:`
+# frontmatter is always-on context; a file with `paths:` activates when at least one changed file in
+# the diff range matches one of its globs. Line 1 of stdout lists activated filenames; remaining
+# lines are the rendered markdown blocks.
+collect_project_review_lenses() { # <dir> (changed files on stdin) → stdout
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 -c '
+import os, re, sys
+
+lens_dir = sys.argv[1]
+changed = [line.strip() for line in sys.stdin if line.strip()]
+if not changed or not os.path.isdir(lens_dir):
+    sys.exit(0)
+
+def glob_to_re(pat: str) -> re.Pattern:
+    pat = pat.strip().lstrip("./")
+    i, n = 0, len(pat)
+    out = ["^"]
+    while i < n:
+        if pat[i:i+3] == "**/":
+            out.append("(?:.+/)?")
+            i += 3
+        elif pat[i:i+3] == "/**" and i + 3 == n:
+            out.append("/.*")
+            i += 3
+        elif pat[i:i+2] == "**":
+            out.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pat[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+def parse_lens(path: str):
+    text = open(path, encoding="utf-8").read()
+    m = re.match(r"^---\r?\n([\s\S]*?)\r?\n---\r?\n?", text)
+    if not m:
+        return [], text.strip()
+    fm, body = m.group(1), text[m.end():].strip()
+    paths = []
+    in_paths = False
+    for line in fm.splitlines():
+        if re.match(r"^paths:\s*$", line):
+            in_paths = True
+            continue
+        if in_paths:
+            item = re.match(r"^\s+-\s*(.+?)\s*$", line)
+            if item:
+                val = re.sub(r"\s+#.*$", "", item.group(1)).strip().strip("\x27\"")
+                if val:
+                    paths.append(val)
+                continue
+            in_paths = False
+    return paths, body
+
+entries = []
+for fname in sorted(os.listdir(lens_dir)):
+    if not fname.endswith(".md") or fname.startswith("_"):
+        continue
+    fpath = os.path.join(lens_dir, fname)
+    if not os.path.isfile(fpath):
+        continue
+    globs, body = parse_lens(fpath)
+    if not body:
+        continue
+    if not globs:
+        entries.append((0, fname, body))
+    else:
+        regs = [glob_to_re(g) for g in globs]
+        if any(r.match(cf) for cf in changed for r in regs):
+            entries.append((1, fname, body))
+
+entries.sort(key=lambda t: (t[0], t[1]))
+if not entries:
+    sys.exit(0)
+
+print(", ".join(e[1] for e in entries))
+for _, fname, body in entries:
+    stem = fname[:-3]
+    print(f"### Project review lens: {stem}\n\n{body}\n")
+' "$1"
 }
 
 # --- generated files -------------------------------------------------------------------------------
@@ -1180,10 +1412,43 @@ EOF
   # Repo-wide context every lens should carry — house rules, the attack surfaces this codebase
   # actually has, the components a reviewer keeps mis-reading. It exists so a repository can add its
   # own facts WITHOUT forking six lens files to say the same thing six times.
-  local CONTEXT_NOTE=""
+  local CONTEXT_NOTE="" context_parts=()
+  if [ -s "$TRACKED_LENS_DIR/_context.md" ]; then
+    context_parts+=("$(cat "$TRACKED_LENS_DIR/_context.md")")
+    say "appending project context from ${TRACKED_LENS_DIR#"$ROOT"/}/_context.md"
+  fi
   if [ -s "$LENS_DIR/_context.md" ]; then
-    CONTEXT_NOTE="$(printf '## Project context\n\n%s' "$(cat "$LENS_DIR/_context.md")")"
+    context_parts+=("$(cat "$LENS_DIR/_context.md")")
     say "appending project context from ${LENS_DIR#"$ROOT"/}/_context.md"
+  fi
+  if [ "${NO_PROJECT_LENSES:-0}" -ne 1 ]; then
+    local pdir="${GROK_REVIEW_PROJECT_LENSES_DIR:-}"
+    if [ -z "$pdir" ]; then
+      if [ -d "$ROOT/.agents/code-review/lenses" ]; then pdir="$ROOT/.agents/code-review/lenses"
+      elif [ -d "$ROOT/.opencode/code-review/lenses" ]; then pdir="$ROOT/.opencode/code-review/lenses"
+      fi
+    fi
+    if [ -n "$pdir" ] && [ -d "$pdir" ]; then
+      local pl_out pl_names pl_body
+      if [ "$GEN_COUNT" -gt 0 ]; then
+        pl_out="$(git diff --name-only "$DIFF_FROM...HEAD" -- "${GEN_EXCLUDES[@]}" | collect_project_review_lenses "$pdir")"
+      else
+        pl_out="$(git diff --name-only "$DIFF_FROM...HEAD" | collect_project_review_lenses "$pdir")"
+      fi
+      if [ -n "$pl_out" ]; then
+        pl_names="$(head -n 1 <<<"$pl_out")"
+        pl_body="$(tail -n +2 <<<"$pl_out")"
+        context_parts+=("$pl_body")
+        say "appending project review lenses from ${pdir#"$ROOT"/}: $pl_names"
+      fi
+    fi
+  fi
+  if [ "${#context_parts[@]}" -gt 0 ]; then
+    local joined="" part
+    for part in "${context_parts[@]}"; do
+      if [ -z "$joined" ]; then joined="$part"; else joined="$(printf '%s\n\n%s' "$joined" "$part")"; fi
+    done
+    CONTEXT_NOTE="$(printf '## Project context\n\n%s' "$joined")"
   fi
 
   local BRIEF; BRIEF="$(mktemp "$OUT.brief.XXXXXX")"
@@ -1206,14 +1471,15 @@ EOF
 
   # Omitted, not defaulted: passing --model "" would be an error, and passing a value invented here
   # would override the CLI's configured default, which is the thing we are deferring to.
-  local SELECT=()
+  local SELECT=() ISOLATE=() iso_flag
   [ -z "$MODEL" ]  || SELECT+=(--model "$MODEL")
   [ -z "$EFFORT" ] || SELECT+=(--effort "$EFFORT")
+  while IFS= read -r iso_flag; do [ -n "$iso_flag" ] && ISOLATE+=("$iso_flag"); done < <(grok_isolation_flags)
 
-  # json, not plain: `plain` streams every intermediate assistant message, so a response file
-  # written from it can hold the reviewer's draft AND its final review — two verdicts to triage
-  # where there is one review. json carries the final text alone, plus the stop reason that says
-  # whether it finished.
+  # `--output-format json` returns structured metadata (`stopReason`, `sessionId`, `usage`,
+  # `modelUsage`, `total_cost_usd`) alongside `.text`. Note that grok 1.0.x concatenates assistant
+  # narration across tool turns into `.text` without a newline separator, which `normalize_review_text`
+  # repairs below before section parsing.
   #
   # Backgrounded and waited on so the TERM trap is serviced while grok runs: that is what makes
   # /grok:cancel able to record what the attempt consumed instead of leaving a marker behind.
@@ -1231,7 +1497,8 @@ EOF
   timeout "$TIMEOUT_SECS" "$GROK_BIN" \
     --prompt-file "$BRIEF" \
     --cwd "$ROOT" \
-    "${SELECT[@]}" \
+    ${SELECT[@]+"${SELECT[@]}"} \
+    ${ISOLATE[@]+"${ISOLATE[@]}"} \
     --sandbox "$SANDBOX" \
     --permission-mode bypassPermissions \
     --output-format json > "$RAW" 2>"$PARTIAL.err" &
@@ -1271,6 +1538,8 @@ EOF
   fi
 
   MODEL_USED="$(json_models "$RAW" 2>/dev/null || true)"
+  local SESSION_ID
+  SESSION_ID="$(json_str "$RAW" sessionId 2>/dev/null || true)"
   # `|| true` on both reads, deliberately: a truncated or unparseable $RAW makes jq/python
   # non-zero, and under `set -e` a bare command substitution would exit 1 right here — no ABORT
   # line, no accounting, and no ledger row for a run that DID reach the model.
@@ -1278,7 +1547,7 @@ EOF
   text="$(json_str "$RAW" text 2>/dev/null || true)"
   [ -n "$text" ] || { print_accounting "failed — no response text"
     fail no-text "grok returned no response text — raw JSON kept at $RAW."; }
-  printf '%s\n' "$text" > "$PARTIAL"
+  printf '%s\n' "$text" | normalize_review_text > "$PARTIAL"
   stop="$(json_str "$RAW" stopReason 2>/dev/null || true)"
   [ -n "$stop" ] || { print_accounting "failed — unparseable result JSON"
     fail bad-json "grok exited 0 but its result JSON has no stopReason — truncated or not JSON at all. Raw output kept at $RAW."; }
@@ -1288,6 +1557,63 @@ EOF
   bytes=$(wc -c < "$PARTIAL")
   [ "$bytes" -ge "$MIN_BYTES" ] || { print_accounting "failed — ${bytes} bytes"
     fail "short:$bytes" "grok returned only ${bytes} bytes — too short to be a review. Kept at $PARTIAL."; }
+
+  # One bounded `--resume` salvage turn when a finished review omitted its `## Claim table` or
+  # closing sentinel (e.g. prose summary written instead of the table). Runs zero tools against the
+  # already-cached session and logs its own `salvage` ledger row before the post-gates re-check.
+  local has_sentinel=0
+  grep -qF -- "$SENTINEL" "$PARTIAL" && has_sentinel=1
+  n_claims="$(claim_row_count "$PARTIAL")"
+  if { [ "$has_sentinel" -eq 0 ] || [ "${n_claims:-0}" -le 0 ]; } &&
+     [ "${SALVAGE:-1}" -ne 0 ] && [ -n "$SESSION_ID" ] && grok_supports_flag "--resume"; then
+    say "response omitted $( [ "${n_claims:-0}" -le 0 ] && echo '## Claim table' || echo "sentinel '$SENTINEL'" ) — attempting 1-turn --resume salvage on session $SESSION_ID"
+    local SALVAGE_BRIEF RAW_SALVAGE claims_list salvage_rc salvage_stop salvage_text main_raw
+    SALVAGE_BRIEF="$(mktemp "$OUT.salvage.XXXXXX")"
+    RAW_SALVAGE="$PARTIAL.salvage.json"
+    claims_list="$(section_body "$BODY" 'load-bearing claims')"
+    [ -n "$claims_list" ] || claims_list="$(section_body "$BODY" 'the claims to attack')"
+    {
+      echo "Your completed review omitted the required structured footer. Do NOT run any tools or re-read files."
+      echo "From what you already verified in this session, output ONLY:"
+      if [ "${n_claims:-0}" -le 0 ]; then
+        echo
+        echo "## Claim table"
+        echo
+        echo "One row per load-bearing claim below, in order (HOLDS — <claim> | BROKEN Fn — <claim> | UNVERIFIED — <claim>):"
+        [ -z "$claims_list" ] || printf '\n%s\n' "$claims_list"
+      fi
+      echo
+      echo "$CLOSING_INSTRUCTION"
+      echo
+      echo "$SENTINEL"
+    } >"$SALVAGE_BRIEF"
+    set +e
+    timeout "$SALVAGE_TIMEOUT_SECS" "$GROK_BIN" \
+      --resume "$SESSION_ID" \
+      --prompt-file "$SALVAGE_BRIEF" \
+      --cwd "$ROOT" \
+      ${SELECT[@]+"${SELECT[@]}"} \
+      ${ISOLATE[@]+"${ISOLATE[@]}"} \
+      --sandbox "$SANDBOX" \
+      --permission-mode bypassPermissions \
+      --output-format json >"$RAW_SALVAGE" 2>"$PARTIAL.salvage.err"
+    salvage_rc=$?
+    set -e
+    rm -f "$SALVAGE_BRIEF"
+    main_raw="$RAW"; RAW="$RAW_SALVAGE"; ledger_run salvage; RAW="$main_raw"
+    if [ "$salvage_rc" -eq 0 ]; then
+      salvage_stop="$(json_str "$RAW_SALVAGE" stopReason 2>/dev/null || true)"
+      salvage_text="$(json_str "$RAW_SALVAGE" text 2>/dev/null || true)"
+      if [ "$salvage_stop" = "end_turn" ] && [ -n "$salvage_text" ]; then
+        grep -vF -- "$SENTINEL" "$PARTIAL" > "$PARTIAL.merged" || true
+        printf '\n\n%s\n' "$(printf '%s\n' "$salvage_text" | normalize_review_text)" >> "$PARTIAL.merged"
+        mv "$PARTIAL.merged" "$PARTIAL"
+        bytes=$(wc -c < "$PARTIAL")
+      fi
+    fi
+    rm -f "$RAW_SALVAGE" "$PARTIAL.salvage.err"
+  fi
+
   grep -qF -- "$SENTINEL" "$PARTIAL" || { print_accounting "failed — no sentinel"
     fail no-sentinel "response has no '$SENTINEL' marker — truncated, or the brief did not ask for it. Kept at $PARTIAL."; }
 
@@ -1336,6 +1662,7 @@ EOF
   # satisfy the section search. Truncated to the cap; the full table stays in $OUT.
   extract_claim_table "$PARTIAL" >"$CLAIMSFILE"
   git rev-parse HEAD >"$HEADFILE"
+  [ -z "$SESSION_ID" ] || printf '%s\n' "$SESSION_ID" >"$SESSIONFILE"
   printf '%s\n' "$OUT" >"$LASTFILE"
   git rev-parse HEAD >"$LASTFILE.head"
   ledger_run ok
@@ -1343,10 +1670,129 @@ EOF
   local cost; cost="$(json_str "$RAW" total_cost_usd)"
   rm -f "$PARTIAL" "$PARTIAL.err" "$RAW"
   say "$CLAIMSFILE  ($n_claims claim-table row(s) for the next round)"
+  [ -z "$SESSION_ID" ] || say "$SESSIONFILE  (saved session $SESSION_ID for 'run-review.sh reply')"
   say "findings are CLAIMS — confirm each against the code before editing. Record dispositions in $RESPONSE, citing F<n>."
   say "review promoted ($(wc -l < "$OUT") lines, ${bytes} bytes, ${MODEL_USED:-model unreported}${cost:+, \$$cost})"
   # LAST line on stdout: the promoted review's path, so the caller can read it without parsing prose.
   echo "$OUT"
+}
+
+# --- reply: two-way follow-up on a promoted review's saved session -----------------------------------
+do_reply() {
+  parse_run_args "$@"
+  [ -x "$GROK_BIN" ] || die "grok CLI not found at '$GROK_BIN' (set GROK_BIN, or run /grok:setup)"
+  grok_supports_flag "--resume" ||
+    die "$GROK_BIN does not support --resume — upgrade grok to use two-way session replies."
+  [ -f "$PROFILE_FILE" ] || die "no $PROFILE_FILE — run /grok:setup first."
+  grep -qE "^\[profiles\.$SANDBOX\]" "$PROFILE_FILE" ||
+    die "profile '$SANDBOX' is not defined in $PROFILE_FILE — run /grok:setup."
+  if [ -f "$HOME/.grok/sandbox.toml" ] && grep -qE "^\[profiles\.$SANDBOX\]" "$HOME/.grok/sandbox.toml"; then
+    die "~/.grok/sandbox.toml also defines [profiles.$SANDBOX], and the user file WINS over $PROFILE_FILE."
+  fi
+  [ -s "$SESSIONFILE" ] ||
+    die "no saved session at $SESSIONFILE — promote a review first (or this review ran on a grok version that returned no sessionId)."
+  [ -n "$REPLY_MSG" ] || [ -n "$REPLY_FILE" ] ||
+    die "reply requires --message <text> or --prompt-file <path>."
+  [ -z "$REPLY_MSG" ] || [ -z "$REPLY_FILE" ] ||
+    die "pass either --message or --prompt-file, not both."
+  [ -z "$REPLY_FILE" ] || [ -s "$REPLY_FILE" ] ||
+    die "--prompt-file '$REPLY_FILE' does not exist or is empty."
+
+  local SESSION_ID
+  SESSION_ID="$(tr -d '[:space:]' <"$SESSIONFILE")"
+  [ -n "$SESSION_ID" ] || die "$SESSIONFILE is empty."
+
+  exec 9>"$LOCK"
+  flock -n 9 || die "another $LENS operation for '$TOPIC' is already running (lock: $LOCK)"
+
+  MARKER_OWNED=0
+  marker_line() { echo "$$ $(proc_start $$) $LENS-reply '$TOPIC'${ROUND:+ round $ROUND} $(date -u +%Y-%m-%dT%H:%M:%SZ)"; }
+  if ! (set -o noclobber; marker_line >"$MARKER") 2>/dev/null; then
+    local held; held="$(cat "$MARKER" 2>/dev/null || true)"
+    if marker_alive "$held"; then
+      [ "$PARALLEL" -eq 1 ] ||
+        die "another grok review is running ($held). Wait for it, cancel it, or pass --parallel."
+    else
+      rm -f "$MARKER"
+      (set -o noclobber; marker_line >"$MARKER") 2>/dev/null && MARKER_OWNED=1
+    fi
+  else
+    MARKER_OWNED=1
+  fi
+  release_marker() { [ "${MARKER_OWNED:-0}" -eq 1 ] && rm -f "$MARKER"; return 0; }
+  trap release_marker EXIT
+
+  local idx=1 REPLY_OUT
+  while [ -e "$DIR/$LENS-review$SUFFIX-reply-$idx.md" ]; do idx=$((idx + 1)); done
+  REPLY_OUT="$DIR/$LENS-review$SUFFIX-reply-$idx.md"
+
+  local BRIEF PARTIAL TREE_BEFORE HEAD_BEFORE
+  BRIEF="$(mktemp "$REPLY_OUT.brief.XXXXXX")"
+  PARTIAL="$(mktemp "$REPLY_OUT.partial.XXXXXX")"
+  RAW="$PARTIAL.json"
+  if [ -n "$REPLY_FILE" ]; then cp "$REPLY_FILE" "$BRIEF"; else printf '%s\n' "$REPLY_MSG" >"$BRIEF"; fi
+
+  DIFF_LINES=0 DIFF_BYTES=0 FILES_CHANGED=0 DELTA=0 GEN_NOTE=""
+  TREE_BEFORE="$(git status --porcelain)"
+  HEAD_BEFORE="$(git rev-parse HEAD)"
+
+  local SELECT=() ISOLATE=() iso_flag
+  [ -z "$MODEL" ]  || SELECT+=(--model "$MODEL")
+  [ -z "$EFFORT" ] || SELECT+=(--effort "$EFFORT")
+  while IFS= read -r iso_flag; do [ -n "$iso_flag" ] && ISOLATE+=("$iso_flag"); done < <(grok_isolation_flags)
+
+  say "reply #$idx on $LENS${SUFFIX:+ (round $ROUND)} '$TOPIC' [session $SESSION_ID, effort $EFFORT]"
+  set +e
+  timeout "$TIMEOUT_SECS" "$GROK_BIN" \
+    --resume "$SESSION_ID" \
+    --prompt-file "$BRIEF" \
+    --cwd "$ROOT" \
+    ${SELECT[@]+"${SELECT[@]}"} \
+    ${ISOLATE[@]+"${ISOLATE[@]}"} \
+    --sandbox "$SANDBOX" \
+    --permission-mode bypassPermissions \
+    --output-format json >"$RAW" 2>"$PARTIAL.err"
+  local rc=$?
+  set -e
+  rm -f "$BRIEF"
+
+  if [ "$rc" -eq 124 ]; then
+    print_accounting "failed — reply timed out"
+    fail timeout "grok reply timed out after ${TIMEOUT_SECS}s. Raw output: $RAW  stderr: $PARTIAL.err"
+  elif [ "$rc" -ne 0 ]; then
+    echo "--- grok stderr (tail) ---" >&2; tail -20 "$PARTIAL.err" >&2
+    print_accounting "failed — grok reply exited $rc"
+    fail "exit:$rc" "grok reply exited $rc. Raw output: $RAW  stderr: $PARTIAL.err"
+  fi
+  if grep -qiE 'without enforcement|sandbox.*(not applied|could not|failed|disabled)' "$PARTIAL.err"; then
+    print_accounting "failed — sandbox not enforced"
+    fail sandbox-unenforced "grok reported the sandbox was not enforced during reply."
+  fi
+
+  MODEL_USED="$(json_models "$RAW" 2>/dev/null || true)"
+  local text stop
+  text="$(json_str "$RAW" text 2>/dev/null || true)"
+  [ -n "$text" ] || { print_accounting "failed — no reply text"; fail no-text "grok returned no reply text."; }
+  stop="$(json_str "$RAW" stopReason 2>/dev/null || true)"
+  [ "$stop" = "end_turn" ] || { print_accounting "failed — stopped with '$stop'"; fail "stop:$stop" "grok reply stopped with '$stop'."; }
+  printf '%s\n' "$text" | normalize_review_text >"$PARTIAL"
+
+  if [ "$(git status --porcelain)" != "$TREE_BEFORE" ] || [ "$(git rev-parse HEAD)" != "$HEAD_BEFORE" ]; then
+    print_accounting "failed — tree changed during reply"
+    fail tree-changed "tree changed while reply ran; output kept at $PARTIAL."
+  fi
+
+  local STAMPED; STAMPED="$(mktemp "$REPLY_OUT.partial.XXXXXX")"
+  { printf '<!-- run-review.sh: reply #%s on %s review%s of %s (session %s) by %s, effort %s. -->\n\n' \
+      "$idx" "$LENS" "${ROUND:+ round $ROUND}" "$TOPIC" "$SESSION_ID" "${MODEL_USED:-model unreported}" "$EFFORT"
+    cat "$PARTIAL"
+  } >"$STAMPED"
+  chmod 0644 "$STAMPED"
+  mv "$STAMPED" "$REPLY_OUT"
+  ledger_run reply
+  print_accounting "ok — reply saved"
+  rm -f "$PARTIAL" "$PARTIAL.err" "$RAW"
+  echo "$REPLY_OUT"
 }
 
 # Printed for a SUCCESS as well as a failure: an author who cannot see what a good run cost has no
@@ -1378,6 +1824,7 @@ case "$CMD" in
   new-lens)     [ $# -ge 1 ] || usage; n="$1"; shift; new_lens "$n" "$@" ;;
   init)         do_init "$@" ;;
   review)       do_review "$@" ;;
+  reply)        do_reply "$@" ;;
   status)       show_status ;;
   usage)        if [ "${1:-}" = "--topic" ]; then [ $# -ge 2 ] || usage; show_ledger "$2"; else [ $# -eq 0 ] || usage; show_ledger ""; fi ;;
   cancel)       do_cancel ;;

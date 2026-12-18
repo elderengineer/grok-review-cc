@@ -59,17 +59,29 @@ closing_above_sentinel() { # <file>
 # total_cost_usd. FAKE_MODE picks the failure a case wants to drill.
 cat >"$FAKE" <<'FAKEEOF'
 #!/usr/bin/env bash
-brief=""
+brief="" resume_id=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --prompt-file) brief="$2"; shift 2 ;;
     --effort) printf 'effort %s\n' "$2" >>"$FAKE_LOG"; shift 2 ;;
+    --resume) resume_id="$2"; printf 'resume %s\n' "$2" >>"$FAKE_LOG"; shift 2 ;;
+    --no-memory|--no-subagents|--disable-web-search) printf 'flag %s\n' "$1" >>"$FAKE_LOG"; shift ;;
+    --help)
+      echo "Usage: grok [OPTIONS]"
+      if [ "${FAKE_MODERN_FLAGS:-0}" = "1" ]; then
+        echo "  -r, --resume [<SESSION_ID>]"
+        echo "      --no-memory"
+        echo "      --no-subagents"
+        echo "      --disable-web-search"
+      fi
+      exit 0
+      ;;
     --version) echo "grok 1.0.5 (fake)"; exit 0 ;;
     *) shift ;;
   esac
 done
 [ -n "$brief" ] && cp "$brief" "$FAKE_MSG"
-echo "call ${FAKE_MODE:-ok}" >>"$FAKE_LOG"
+echo "call ${FAKE_MODE:-ok}${resume_id:+ resume:$resume_id}" >>"$FAKE_LOG"
 
 body_ok() {
   cat <<'TXT'
@@ -92,20 +104,55 @@ Verdict: mergeable with the listed changes.
 TXT
 }
 
-emit() { # <text> <stopReason>
+emit() { # <text> <stopReason> [sessionId]
   python3 -c '
 import json, sys
-print(json.dumps({
+d = {
   "text": sys.argv[1], "stopReason": sys.argv[2], "num_turns": 7,
   "usage": {"input_tokens": 1000, "cache_read_input_tokens": 40000,
             "output_tokens": 2000, "total_tokens": 43000},
   "modelUsage": {"grok-fake-1": {"modelCalls": 7}},
   "total_cost_usd": 0.1234,
-}))' "$1" "$2"
+}
+if len(sys.argv) > 3 and sys.argv[3]:
+  d["sessionId"] = sys.argv[3]
+print(json.dumps(d))' "$1" "$2" "${3:-}"
 }
 
 case "${FAKE_MODE:-ok}" in
-  ok)          emit "$(body_ok)" end_turn ;;
+  ok)          emit "$(body_ok)" end_turn "${FAKE_SESSION_ID:-}" ;;
+  glued)
+    emit "I'll inspect the diff.Next I'll check the claims.### F1 — glued finding
+
+- **Severity** — major
+- **Location** — src/a.txt:1
+- **Failure scenario** — multi-turn JSON text concatenated without a newline before \`foo## not-a-heading\` and before the claim table heading, reproducing the grok 1.0.x headless bug on real multi-turn runs.
+- **Suggested fix** — split glued headings outside backticks.
+
+Verdict: mergeable with changes.## Claim table
+
+- BROKEN F1 — the first load-bearing claim
+- HOLDS — the second load-bearing claim<!-- END OF REVIEW -->" end_turn "sess-glued-1" ;;
+  salvage_ok)
+    if [ -n "$resume_id" ]; then
+      emit "## Claim table
+
+- BROKEN F1 — the first load-bearing claim
+- HOLDS — the second load-bearing claim
+
+<!-- END OF REVIEW -->" end_turn "$resume_id"
+    else
+      emit "$(body_ok | sed '/## Claim table/,$d')
+Additional context verified across callers and edge cases so this completed review clears the 400-byte minimum gate before salvage runs." end_turn "sess-salvage-1"
+    fi ;;
+  salvage_bad)
+    emit "$(body_ok | sed '/## Claim table/,$d')
+Additional context verified across callers and edge cases so this completed review clears the 400-byte minimum gate before salvage runs." end_turn "sess-salvage-bad" ;;
+  reply_ok)
+    emit "Clarification on F1: the race triggers when two callers interleave on line 1." end_turn "${resume_id:-sess-reply-1}" ;;
+  reply_dirty)
+    touch "$FAKE_REPO/reply-injected.txt"
+    emit "Clarification that mutated the tree." end_turn "${resume_id:-sess-reply-1}" ;;
   short)       emit "too short" end_turn ;;
   nosentinel)  emit "$(body_ok | grep -v 'END OF REVIEW')" end_turn ;;
   noclaims)    emit "$(body_ok | sed '/## Claim table/,$d')$(printf '\n<!-- END OF REVIEW -->\n')" end_turn ;;
@@ -583,6 +630,100 @@ printf '[profiles.grok-review]\nextends = "read-only"\ndeny = ["**/*.pem"]\n' >"
 good_brief "$TMPROOT/.grok-review/feat/code-review-prompt.md"
 rc=$( ( cd "$TMPROOT" && bash "$SCRIPT" review code ) >/dev/null 2>&1; echo $?)
 check "a repo under /tmp is refused (read-only still permits writes there)" "$(died $rc)"
+
+# ==================================================================================================
+banner "hardened sandbox profile, idempotent --force, and expired auth warning"
+check "rendered profile denies host ~/.ssh" "$(have "$REPO/.grok/sandbox.toml" '"~/.ssh"' && echo 0 || echo 1)"
+check "rendered profile avoids bare **/ globs that hit 2M-entry bwrap ceiling" "$(! grep -q '\*\*/' "$REPO/.grok/sandbox.toml" && echo 0 || echo 1)"
+run setup --no-probe --force >/dev/null 2>&1
+run setup --no-probe --force >/dev/null 2>&1
+check "setup --force does not duplicate the comment header" \
+  "$([ "$(grep -c '^# Sandbox profile for the grok review harness' "$REPO/.grok/sandbox.toml")" = 1 ] && echo 0 || echo 1)"
+printf '{"https://auth.x.ai::u1":{"expires_at":1000,"secret":"DO-NOT-PRINT-SECRET"}}\n' >"$HOME/.grok/auth.json"
+exp_out="$(run setup --no-probe 2>&1)"
+check "setup warns when auth.json token is expired" "$(grep -q 'WARNING.*expired' <<<"$exp_out" && echo 0 || echo 1)"
+check "setup never echoes auth.json contents" "$(! grep -q 'DO-NOT-PRINT-SECRET' <<<"$exp_out" && echo 0 || echo 1)"
+printf '{"fake":true}\n' >"$HOME/.grok/auth.json"
+git -C "$REPO" checkout -q -- .grok/sandbox.toml 2>/dev/null || git -C "$REPO" commit -qam "refresh profile"
+
+# ==================================================================================================
+banner "glued multi-turn headings, 1-turn --resume salvage, and 2-way reply"
+p="$REPO/.grok-review/glued/code-review-prompt.md"; mkdir -p "$(dirname "$p")"; good_brief "$p"
+rc=$(FAKE_MODERN_FLAGS=1 FAKE_MODE=glued run review code --topic glued >/dev/null 2>&1; echo $?)
+check "glued multi-turn JSON headings and sentinel are normalized and promoted" "$(lived $rc)"
+check "…inline backtick ## inside prose is left untouched" "$(have "$REPO/.grok-review/glued/code-review.md" '`foo## not-a-heading`' && echo 0 || echo 1)"
+check "…sessionId is recorded in .session" "$([ "$(cat "$REPO/.grok-review/glued/code-review.session")" = "sess-glued-1" ] && echo 0 || echo 1)"
+check "…modern isolation flags are forwarded when grok supports them" \
+  "$(grep -q 'flag --no-memory' "$FAKE_LOG" && grep -q 'flag --no-subagents' "$FAKE_LOG" && grep -q 'flag --disable-web-search' "$FAKE_LOG" && echo 0 || echo 1)"
+
+p="$REPO/.grok-review/salvage/code-review-prompt.md"; mkdir -p "$(dirname "$p")"; good_brief "$p"
+rc=$(FAKE_MODERN_FLAGS=1 FAKE_MODE=salvage_ok run review code --topic salvage >/dev/null 2>&1; echo $?)
+check "a finished review missing its claim table is salvaged in 1 --resume turn" "$(lived $rc)"
+check "…the salvage turn is recorded in the ledger" "$(awk -F'\t' '$2=="salvage" && $6=="salvage"{n++} END{exit !(n==1)}' "$REPO/.grok-review/usage.log" && echo 0 || echo 1)"
+check "…and the salvaged claim table is extracted" "$(have "$REPO/.grok-review/salvage/code-review.claims.md" 'BROKEN F1' && echo 0 || echo 1)"
+
+p="$REPO/.grok-review/salvage-bad/code-review-prompt.md"; mkdir -p "$(dirname "$p")"; good_brief "$p"
+rc=$(FAKE_MODERN_FLAGS=1 FAKE_MODE=salvage_bad run review code --topic salvage-bad >/dev/null 2>&1; echo $?)
+check "when salvage still produces no claim table, the run still aborts" "$(died $rc)"
+check "…after attempting the 1-turn salvage once" "$(awk -F'\t' '$2=="salvage-bad" && $6=="salvage"{n++} END{exit !(n==1)}' "$REPO/.grok-review/usage.log" && echo 0 || echo 1)"
+
+reply_out="$(FAKE_MODERN_FLAGS=1 FAKE_MODE=reply_ok run reply code --topic glued --message "Explain F1 in more detail" 2>/dev/null)"; rc=$?
+check "reply resumes the saved session and succeeds" "$(lived $rc)"
+check "…writing code-review-reply-1.md" "$([ "$reply_out" = "$REPO/.grok-review/glued/code-review-reply-1.md" ] && [ -f "$reply_out" ] && echo 0 || echo 1)"
+check "…passing --resume with the saved sessionId" "$(grep -q 'resume sess-glued-1' "$FAKE_LOG" && echo 0 || echo 1)"
+check "…and recording a reply row in the ledger" "$(awk -F'\t' '$2=="glued" && $6=="reply"{n++} END{exit !(n==1)}' "$REPO/.grok-review/usage.log" && echo 0 || echo 1)"
+
+rc=$(FAKE_MODERN_FLAGS=1 FAKE_MODE=reply_dirty run reply code --topic glued --message "Mutate tree" >/dev/null 2>&1; echo $?)
+check "reply refuses when the working tree changes" "$(died $rc)"
+rm -f "$REPO/reply-injected.txt"
+
+# ==================================================================================================
+banner "tracked .grok/lenses, path-gated project review lenses, and remote-first detect_base"
+run new-lens tracked-audit --tracked >/dev/null 2>&1
+check "new-lens --tracked writes under .grok/lenses/" "$([ -f "$REPO/.grok/lenses/tracked-audit.md" ] && echo 0 || echo 1)"
+out="$(run lenses 2>&1)"
+check "tracked lens appears in lenses list as project" "$(grep -qE '^tracked-audit +project' <<<"$out" && echo 0 || echo 1)"
+rm -rf "$REPO/.grok/lenses"
+
+mkdir -p "$REPO/.opencode/code-review/lenses"
+cat >"$REPO/.opencode/code-review/lenses/code.md" <<'EOF'
+Always-on repo house rule: money is integer cents.
+EOF
+cat >"$REPO/.opencode/code-review/lenses/src-area.md" <<'EOF'
+---
+paths:
+  - 'src/**'
+---
+Path-gated src rule: check idempotency in src.
+EOF
+cat >"$REPO/.opencode/code-review/lenses/billing-area.md" <<'EOF'
+---
+paths:
+  - 'billing/**'
+---
+Path-gated billing rule: must not activate on src-only diffs.
+EOF
+git -C "$REPO" add .opencode && git -C "$REPO" commit -qm "add project lenses"
+p="$REPO/.grok-review/plens/code-review-prompt.md"; mkdir -p "$(dirname "$p")"; good_brief "$p"
+FAKE_MODE=ok run review code --topic plens >/dev/null 2>&1
+check "always-on project lens (no paths:) is appended" "$(have "$FAKE_MSG" 'money is integer cents' && echo 0 || echo 1)"
+check "matching path-gated project lens is appended" "$(have "$FAKE_MSG" 'check idempotency in src' && echo 0 || echo 1)"
+check "non-matching path-gated project lens is omitted" "$(! have "$FAKE_MSG" 'must not activate on src-only diffs' && echo 0 || echo 1)"
+
+p="$REPO/.grok-review/plens-off/code-review-prompt.md"; mkdir -p "$(dirname "$p")"; good_brief "$p"
+FAKE_MODE=ok run review code --topic plens-off --no-project-lenses >/dev/null 2>&1
+check "--no-project-lenses skips project review lenses" "$(! have "$FAKE_MSG" 'money is integer cents' && echo 0 || echo 1)"
+
+# Remote-first detect_base: advance origin/main past local main so only a 2-line delta remains.
+BARE="$TMP/origin.git"
+git init -q --bare "$BARE"
+git -C "$REPO" remote add origin "$BARE"
+git -C "$REPO" push -q origin feat-x:main
+printf 'post-origin-1\npost-origin-2\n' >>"$REPO/src/a.txt"
+git -C "$REPO" commit -qam "after origin/main"
+p="$REPO/.grok-review/remote-base/code-review-prompt.md"; mkdir -p "$(dirname "$p")"; good_brief "$p"
+FAKE_MODE=ok run review code --topic remote-base >/dev/null 2>&1
+check "detect_base prefers origin/main over stale local main" "$(have "$FAKE_MSG" 'git diff origin/main...HEAD' && echo 0 || echo 1)"
 
 # ==================================================================================================
 echo

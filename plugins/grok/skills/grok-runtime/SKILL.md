@@ -23,6 +23,7 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/run-review.sh" setup [--force] [--no-probe] 
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/run-review.sh" lenses | new-lens <name>       # /grok:lenses
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/run-review.sh" init   <lens> [args…]          # /grok:review, phase 1
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/run-review.sh" review <lens> [args…]          # /grok:review, phase 2
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/run-review.sh" reply  <lens> [args…]          # follow-up on saved session
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/run-review.sh" status | usage | cancel | last | assert-clean
 ```
 
@@ -37,10 +38,11 @@ frontmatter (`summary`, `require`). Resolution is by NAME:
 
 | where | wins | what it is |
 |---|---|---|
-| `<repo>/.grok-review/lenses/<name>.md` | yes | this repo's override, or a lens only this repo has |
+| `<repo>/.grok-review/lenses/<name>.md` | 1st | local scratch override or repo-only lens |
+| `<repo>/.grok/lenses/<name>.md` | 2nd | committed repo override or repo-only lens (`new-lens --tracked`) |
 | `plugins/grok/lenses/<name>.md` | fallback | the shipped default |
 
-Nothing enumerates the set — the list IS the union of the two directories, so a dropped-in file is a
+Nothing enumerates the set — the list IS the union of the directories, so a dropped-in file is a
 lens the moment it exists. Six ship: `code`, `architecture`, `adversarial`, `simplicity`,
 `security`, `coverage`. They are separate runs with separate briefs, because a brief that asks for
 everything gets a review that filters nothing.
@@ -49,8 +51,11 @@ everything gets a review that filters nothing.
 of. That is how `adversarial` is bounded by its claim list: unbounded, an adversarial sweep's yield
 scales with effort rather than defect density. Default when absent: `settled decisions`.
 
-`<repo>/.grok-review/lenses/_context.md`, when present, is appended to **every** brief as *Project
-context* — repo facts that would otherwise be copied into six lens files.
+`<repo>/.grok/lenses/_context.md` (committed) and `<repo>/.grok-review/lenses/_context.md` (scratch),
+when present, are appended to **every** brief as *Project context*. If the repository also keeps
+path-gated project review rules in `.agents/code-review/lenses/` or `.opencode/code-review/lenses/`,
+any rule without `paths:` and any rule whose `paths:` globs match the diff range are appended
+automatically (`--no-project-lenses` opts out).
 
 ## The exchange, in `<repo>/.grok-review/<topic>/`
 
@@ -61,6 +66,7 @@ The topic groups a brief with its rounds and dispositions; it defaults to the br
 | `<lens>-review[-rN]-prompt.md` | Claude, from the lens template (`init` seeds it) |
 | `<lens>-review[-rN].md` | the harness, from Grok's stdout — **only on promotion** |
 | `<lens>-review[-rN].head` | the harness, on promotion — the head SHA that round reviewed |
+| `<lens>-review[-rN].session` | the harness, on promotion — the saved `sessionId` for `reply` follow-ups |
 | `<lens>-review[-rN].claims.md` | the harness, on promotion — the capped claim table for round N+1 |
 | `<lens>-review[-rN]-response.md` | Claude, the dispositions |
 | `../usage.log`, `../last`, `../.running` | the harness — ledger, last promotion, run marker |

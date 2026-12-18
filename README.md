@@ -55,11 +55,12 @@ claims, and starts the review in the background.
 > change to the profile fixes it. `/grok:setup` spots this pair and prints the fix:
 > `export GROK_BIN=$HOME/.grok/downloads/grok-1.0.5-linux-x86_64`.
 
-## Other agents (opencode, ZCode, …)
+## Other agents (Antigravity, opencode, ZCode, …)
 
 Claude Code is not the only host. The harness, the lenses and the brief are agent-agnostic; the
 plugin packaging is not. `install.sh` installs the portable parts for agents that follow the shared
-`SKILL.md` + markdown-command conventions — opencode, ZCode, and anything else that scans
+`SKILL.md` + markdown-command conventions — Antigravity (`<repo>/.agents/skills` or
+`--dest ~/.gemini/config/skills/grok-review`), opencode, ZCode, and anything else that scans
 `~/.agents/skills`:
 
 ```bash
@@ -155,14 +156,14 @@ only, never bugs, and every suggestion has to say what gets deleted and why that
 
 ### Replacing a lens, or adding your own
 
-Put a file at `.grok-review/lenses/<name>.md` in your repository and it wins over the shipped lens
-of the same name. A name that does not ship at all just becomes a new lens. There is no list to
-register it in.
+Put a file at `.grok/lenses/<name>.md` (tracked in git) or `.grok-review/lenses/<name>.md` (local
+scratch) in your repository and it wins over the shipped lens of the same name. A name that does not
+ship at all just becomes a new lens. There is no list to register it in.
 
 ```
-/grok:lenses                       # what you have, and where each one came from
-/grok:lenses new security          # copy the shipped `security` lens so you can edit it
-/grok:lenses new fund-safety       # a lens only your repo has
+/grok:lenses                                 # what you have, and where each one came from
+/grok:lenses new security --tracked          # commit an override of `security` in .grok/lenses/
+/grok:lenses new fund-safety                 # a scratch lens in .grok-review/lenses/
 ```
 
 This matters more than it sounds. The shipped `security` lens has a generic checklist, so it finds
@@ -183,7 +184,10 @@ require: settled decisions, the ways money can be lost
 way `adversarial` demands a list of claims.
 
 If you want to add facts to *every* review instead of one lens, put them in
-`.grok-review/lenses/_context.md`. The harness adds that to each brief as "Project context".
+`.grok/lenses/_context.md` (committed) or `.grok-review/lenses/_context.md` (scratch). The harness
+adds that to each brief as "Project context". If your repository also commits path-gated review
+lenses in `.agents/code-review/lenses/` or `.opencode/code-review/lenses/`, rules matching the
+diff's changed paths are appended automatically (`--no-project-lenses` opts out).
 
 ## The sandbox
 
@@ -215,7 +219,7 @@ bubblewrap. That is why setup writes a custom profile:
 ```toml
 [profiles.grok-review]
 extends = "read-only"
-deny = ["**/.env", "**/*.pem", "**/*.key", "**/id_rsa*", "**/auth.json", "**/.netrc", …]
+deny = ["~/.ssh", "~/.aws", "~/.config/gh", "~/.netrc", ".env", "*/.env", "*.pem", "*/*.pem", …]
 ```
 
 Then it **tests** it. Setup runs one small grok call inside that profile that tries to write into
@@ -252,6 +256,10 @@ Six things keep that in check:
   `linguist-generated` (drizzle snapshots, lockfiles, codegen output) are excluded from the count and
   from the diff command the reviewer runs — the assignment line names what was left out — and
   `GROK_REVIEW_INCLUDE_GENERATED=1` counts them again when a generated file is the subject.
+- **Format misses salvage in one cached turn, and saved sessions take follow-up questions.** If a
+  completed review omits its `## Claim table` or closing sentinel, the harness resumes the saved
+  `sessionId` once with no tool calls to collect the footer before failing. After promotion,
+  `run-review.sh reply <lens> --message "…"` asks follow-up questions on that same read-only session.
 - **Every attempt is logged** to `.grok-review/usage.log`, including failed ones. `/grok:usage`
   prints it. Note that `in_tok` counts uncached input only, `total_tok` is the real number to watch,
   and an empty cost column means the server did not report a cost. Empty means unknown, not free.
